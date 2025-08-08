@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover" />
+  <title>Hand Skeleton (back camera)</title>
+  <style>
+    html,body { height:100%; margin:0; background:#111; color:#eee; font-family:system-ui, -apple-system, sans-serif; }
+    .wrap {
+      display:flex;
+      flex-direction:column;
+      align-items:center;
+      justify-content:center;
+      height:100%;
+      gap:8px;
+      padding:10px;
+      box-sizing:border-box;
+    }
+    #videoContainer {
+      position:relative;
+      width:100%;
+      max-width:960px;
+      aspect-ratio: 4/3;
+      background:#000;
+      border-radius:12px;
+      overflow:hidden;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.6);
+    }
+    video#videoElement {
+      position:absolute;
+      inset:0;
+      width:100%;
+      height:100%;
+      object-fit:cover;
+      transform: scaleX(-1); /* Mirror for natural experience; skeleton will be mirrored to match */
+    }
+    canvas#overlay {
+      position:absolute;
+      inset:0;
+      width:100%;
+      height:100%;
+      pointer-events:none;
+      transform: scaleX(-1); /* match video mirroring */
+    }
+    .controls {
+      display:flex;
+      gap:8px;
+      flex-wrap:wrap;
+      justify-content:center;
+      margin-top:8px;
+    }
+    button {
+      background:#0a84ff;
+      color:white;
+      border:none;
+      padding:8px 12px;
+      border-radius:8px;
+      font-size:16px;
+    }
+    button.secondary {
+      background:#2c2c2e;
+    }
+    .status {
+      width:100%;
+      max-width:960px;
+      text-align:left;
+      font-size:14px;
+      opacity:0.9;
+    }
+    .hint { font-size:13px; opacity:0.9; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>Hand Skeleton (uses back camera)</h2>
+    <div id="videoContainer" aria-hidden="false">
+      <video id="videoElement" playsinline autoplay muted></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div class="controls">
+      <button id="startBtn">Start camera & tracking</button>
+      <button id="stopBtn" class="secondary">Stop</button>
+      <button id="toggleMirror" class="secondary">Toggle Mirror</button>
+      <button id="toggleSkeleton" class="secondary">Toggle Skeleton</button>
+    </div>
+
+    <div class="status" id="status">Status: idle</div>
+    <div class="hint">Tip: Hold your hand in view of the camera. Allow camera permission when requested.</div>
+  </div>
+
+  <!-- MediaPipe Hands + utils from jsdelivr CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+  <script>
+    const videoElement = document.getElementById('videoElement');
+    const canvasElement = document.getElementById('overlay');
+    const canvasCtx = canvasElement.getContext('2d', { willReadFrequently: true });
+
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const statusEl = document.getElementById('status');
+    const toggleMirrorBtn = document.getElementById('toggleMirror');
+    const toggleSkeletonBtn = document.getElementById('toggleSkeleton');
+
+    let camera = null;
+    let mirror = true;
+    let showSkeleton = true;
+
+    // Resize canvas to match video element size
+    function resizeCanvas() {
+      const rect = videoElement.getBoundingClientRect();
+      canvasElement.width = rect.width * window.devicePixelRatio;
+      canvasElement.height = rect.height * window.devicePixelRatio;
+      canvasElement.style.width = rect.width + 'px';
+      canvasElement.style.height = rect.height + 'px';
+      canvasCtx.scale(window.devicePixelRatio, window.devicePixelRatio);
+    }
+
+    window.addEventListener('resize', () => {
+      resizeCanvas();
+    });
+
+    // Setup MediaPipe Hands
+    const hands = new Hands({
+      locateFile: (file) => {
+        // point MediaPipe to its WASM/asset files on jsdelivr
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+      }
+    });
+
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1, // 0 or 1
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.5
+    });
+
+    hands.onResults(onResults);
+
+    function logStatus(s) {
+      statusEl.textContent = 'Status: ' + s;
+    }
+
+    async function startCameraAndTracking() {
+      logStatus('requesting camera...');
+      // Try back camera first (ideal), fallback if not available
+      const constraints = {
+        audio: false,
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 960 },
+          facingMode: { ideal: "environment" } // prefer back camera
+        }
+      };
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        videoElement.srcObject = stream;
+        await videoElement.play();
+        resizeCanvas();
+        logStatus('camera started');
+
+        // Use MediaPipe Camera helper for continuous sending frames
+        camera = new Camera(videoElement, {
+          onFrame: async () => {
+            await hands.send({ image: videoElement });
+          },
+          width: 1280,
+          height: 960
+        });
+        camera.start();
+        logStatus('hand tracking started — move your hand into view');
+      } catch (err) {
+        console.error('Camera error', err);
+        // If failed, try a fallback: exact environment requirement often fails -> try without facingMode
+        if (err.name === 'OverconstrainedError' || err.name === 'NotFoundError') {
+          logStatus('back camera not found — trying default camera...');
+          try {
+            const fallback = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            videoElement.srcObject = fallback;
+            await videoElement.play();
+            resizeCanvas();
+            camera = new Camera(videoElement, {
+              onFrame: async () => {
+                await hands.send({ image: videoElement });
+              },
+              width: 640,
+              height: 480
+            });
+            camera.start();
+            logStatus('tracking started with fallback camera');
+          } catch (e2) {
+            console.error('Fallback camera failed', e2);
+            logStatus('camera access failed: ' + e2.message);
+            alert('Unable to access camera. Check camera permissions and that the page is served over HTTPS.');
+          }
+        } else {
+          logStatus('camera error: ' + err.message);
+          alert('Camera startup error: ' + err.message);
+        }
+      }
+    }
+
+    function stopCameraAndTracking() {
+      if (camera) {
+        try { camera.stop(); } catch(e){}
+        camera = null;
+      }
+      const s = videoElement.srcObject;
+      if (s) {
+        const tracks = s.getTracks();
+        tracks.forEach(t => t.stop());
+        videoElement.srcObject = null;
+      }
+      canvasCtx.clearRect(0,0,canvasElement.width, canvasElement.height);
+      logStatus('stopped');
+    }
+
+    // Draw skeleton using Mediapipe drawing utilities but custom styling for clarity
+    function onResults(results) {
+      // Clear
+      const rect = videoElement.getBoundingClientRect();
+      canvasElement.width = rect.width * window.devicePixelRatio;
+      canvasElement.height = rect.height * window.devicePixelRatio;
+      canvasCtx.setTransform(1,0,0,1,0,0);
+      canvasCtx.scale(window.devicePixelRatio, window.devicePixelRatio);
+      canvasCtx.clearRect(0, 0, rect.width, rect.height);
+
+      // If no hands, show a faint hint
+      if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+        // optional: draw a center guide
+        canvasCtx.save();
+        canvasCtx.globalAlpha = 0.06;
+        canvasCtx.fillStyle = '#fff';
+        canvasCtx.fillRect(rect.width/2 - 1, 0, 2, rect.height);
+        canvasCtx.fillRect(0, rect.height/2 - 1, rect.width, 2);
+        canvasCtx.restore();
+        return;
+      }
+
+      // Draw each hand
+      for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+        const landmarks = results.multiHandLandmarks[i];
+        const handedness = (results.multiHandedness && results.multiHandedness[i]) ? results.multiHandedness[i].label : 'Unknown';
+
+        if (!showSkeleton) continue;
+
+        // Draw bones (connections) with thick line
+        canvasCtx.save();
+        canvasCtx.lineWidth = 2.8;
+        canvasCtx.lineCap = 'round';
+        canvasCtx.lineJoin = 'round';
+
+        // Color by handedness
+        let strokeStyle = (handedness === 'Left') ? '#00e5ff' : '#ff8c00';
+        canvasCtx.strokeStyle = strokeStyle;
+        canvasCtx.fillStyle = strokeStyle;
+
+        // Draw connections manually (MediaPipe provides connections list but it's also available via drawing_utils)
+        const connections = [
+          // palm
+          [0,1],[1,2],[2,3],[3,4], // thumb
+          [0,5],[5,6],[6,7],[7,8], // index
+          [5,9],[9,10],[10,11],[11,12], // middle
+          [9,13],[13,14],[14,15],[15,16], // ring
+          [13,17],[17,18],[18,19],[19,20], // pinky
+          [0,17] // palm base to pinky base
+        ];
+
+        // Draw connections
+        for (const c of connections) {
+          const a = landmarks[c[0]];
+          const b = landmarks[c[1]];
+          canvasCtx.beginPath();
+          canvasCtx.moveTo(a.x * rect.width, a.y * rect.height);
+          canvasCtx.lineTo(b.x * rect.width, b.y * rect.height);
+          canvasCtx.stroke();
+        }
+
+        // Draw joints as small circles
+        for (let j = 0; j < landmarks.length; j++) {
+          const lm = landmarks[j];
+          const x = lm.x * rect.width;
+          const y = lm.y * rect.height;
+          canvasCtx.beginPath();
+          canvasCtx.arc(x, y, 4, 0, 2 * Math.PI);
+          canvasCtx.fill();
+        }
+
+        // Label handedness
+        canvasCtx.font = '14px system-ui, -apple-system, "Helvetica Neue", Arial';
+        canvasCtx.fillText(handedness, landmarks[0].x * rect.width + 6, landmarks[0].y * rect.height - 6);
+
+        canvasCtx.restore();
+      }
+    }
+
+    startBtn.addEventListener('click', async () => {
+      startBtn.disabled = true;
+      await startCameraAndTracking();
+      startBtn.disabled = false;
+    });
+
+    stopBtn.addEventListener('click', () => {
+      stopCameraAndTracking();
+    });
+
+    toggleMirrorBtn.addEventListener('click', () => {
+      mirror = !mirror;
+      if (mirror) {
+        videoElement.style.transform = 'scaleX(-1)';
+        canvasElement.style.transform = 'scaleX(-1)';
+      } else {
+        videoElement.style.transform = '';
+        canvasElement.style.transform = '';
+      }
+    });
+
+    toggleSkeletonBtn.addEventListener('click', () => {
+      showSkeleton = !showSkeleton;
+      toggleSkeletonBtn.textContent = showSkeleton ? 'Toggle Skeleton' : 'Show Only Camera';
+    });
+
+    // Auto start attempt for convenience (will still require user interaction on iOS)
+    // Comment out auto start if you prefer manual start to avoid permission prompt on load.
+    // setTimeout(()=>startBtn.click(), 300);
+
+    // Small helper: if the user switched device orientation after start, resize canvas
+    window.addEventListener('orientationchange', () => {
+      setTimeout(resizeCanvas, 300);
+    });
+  </script>
+</body>
+</html>
